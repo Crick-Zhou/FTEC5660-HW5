@@ -1,0 +1,11 @@
+baseline,best_score,calls,check_score,fixed,kept,learn_score,lost,round,instructions
+55.0,100.0,281,100.0,45,True,56.25,0,1,"Use table cells as exact inputs and carry full precision; do not round intermediate results or let displayed-label rounding alter a rule. For “from A to B,” take A as start and B as end unless wording says otherwise. Keep signs unless a decrease is requested as a magnitude.
+
+- Average of a row over named periods: \(A=(\sum_i V_i)/n\), where \(V_i\) is the row value in each named period and \(n\) is their count. Result has the row’s units.
+- “By how much did X increase/decrease from A to B”: increase \(=V_B-V_A\); decrease \(=V_A-V_B\). Same units as X; do not divide.
+- “Change in X from A to B”: \(C=100(V_B-V_A)/V_A\). Units cancel; result is percent with sign.
+- “Growth in X from A to B”: \(G=100[(V_B/V_A)^{1/n}-1]\), where \(n\) is elapsed periods \(B-A\). Result is annualized percent per period; not total growth. Use only for a positive base unless instructed.
+- “Ratio of X to Y in period P”: \(R=X_P/Y_P\). X is numerator, Y denominator; dimensionless.
+- “X as a share of Y changed from A to B”: \(S=100(X_B/Y_B-X_A/Y_A)\). Result is percentage-point change in the share ratio, with sign; not relative change and not separate level changes.
+
+A single wrong row or period is a lookup error, not a convention. Preserve successful rules unless evidence contradicts them."

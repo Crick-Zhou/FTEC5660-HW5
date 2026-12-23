@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FTEC5660 HW5 starter: a self-improving analyst for an equity research desk.
+"""FTEC5660 HW5: a self-improving analyst for an equity research desk.
 
 How this file works
 -------------------
@@ -8,17 +8,12 @@ Step 2. The provided code loads the desk's three files:
           learn.json  last quarter's questions WITH the desk's answers
           check.json  more answered questions, to test a new version
           test.json   new questions (used only at the end, to score you)
-Step 3. improve() (YOUR CODE) starts from INITIAL_INSTRUCTIONS, finds the
+Step 3. improve() starts from INITIAL_INSTRUCTIONS, finds the
         analyst's mistakes on learn.json, asks an LLM to rewrite the
         instructions, keeps a new version only if it is better, and repeats.
 Step 4. The provided code answers test.json with your best instructions,
         writes best_instructions.txt, history.csv and results.csv, and
         prints your score.
-
-You write the part marked ### YOUR CODE HERE. You may also change
-INITIAL_INSTRUCTIONS and answer(). Everything below the line
-"Everything below is provided" is ready to use: read it to see what the
-helpers do.
 
 Grading: we run YOUR improve() on a DIFFERENT desk whose house style is not
 the same as this desk's. Rules you copy from this desk's answers will not
@@ -46,59 +41,144 @@ MAX_ROUNDS = 5      # improve() may rewrite the instructions at most this often
 MAX_CALLS = 1500    # model calls improve() may make (about US$0.40)
 WORKERS = 16        # questions answered at the same time
 
-# The analyst's first instructions. You may change them, but remember: we
-# grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an equity research analyst. Read the annual report and use "
+    "the most natural financial interpretation of the question."
 )
 
-# The reply format is added after the instructions on every call.
 ANSWER_FORMAT = """
-Reply with JSON only: {"answer": <a number>}
-Give amounts in the units of the table (no $ or commas) and percentages as a
-number (12.5 means 12.5%). Do not round to fewer than 4 decimals."""
+Match the exact row labels, then locate each year by its header. Years may
+run in either direction. A parenthesized table value is negative. Keep the
+table's units. Follow the desk's convention for this exact question wording.
+Return JSON only, with one key "formula" whose string value is a numerical
+Python expression. Substitute the original cells as numbers. Use only
++ - * / ** ( ) and abs. Use ** for powers and parentheses for fractional
+exponents. No names, thousands separators, currency symbols or percent signs.
+Represent a percentage of 12.5% as 12.5. Leave the arithmetic to the
+calculator. Never round intermediate values or the result."""
 
 
 def answer(llm: Any, instructions: str, item: dict) -> float | None:
-    """Answer ONE question with the given instructions; return a number.
+    """Use the model for interpretation and cell selection, calc for arithmetic."""
+    prompt = item["report"] + "\n\nQUESTION: " + item["question"]
+    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT, prompt)
+    data = parse_json(reply)
+    expr = str(data.get("formula", "")).strip().replace("−", "-").replace("^", "**")
+    value = calc(expr) if expr else None
+    if value is None:
+        value = to_float(data.get("answer"))
+    return value if value is not None and abs(value) < float("inf") else None
 
-    ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
-    """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+
+def _kind(question: str) -> str:
+    """Group by question wording only. No formula is assigned here."""
+    q = question.lower().strip()
+    for phrase, kind in (("how did ", "share"), ("by how much ", "by how much"),
+                         ("what was the change ", "change"), ("what was the growth ", "growth"),
+                         ("what was the average ", "average"), ("what was the ratio ", "ratio")):
+        if q.startswith(phrase):
+            return kind
+    return "other"
+
+
+def _sample(rows: list[dict], limit: int, rng: random.Random) -> list[dict]:
+    """Prefer contrasting examples before repeating a sign and time span."""
+    shuffled = rng.sample(rows, len(rows))
+    # Prioritize informative, nonzero labels and completed predictions.
+    shuffled.sort(key=lambda r: (r["model_answer"] is None, r["correct_answer"] == 0))
+    chosen, extra, seen = [], [], set()
+    for row in shuffled:
+        q = row["question"].lower()
+        years = [int(y) for y in re.findall(r"\b(?:19|20)\d{2}\b", q)]
+        span = abs(years[-1] - years[-2]) if len(years) >= 2 else 0
+        signature = (row["correct_answer"] < 0, "decrease" in q, span)
+        (extra if signature in seen else chosen).append(row)
+        seen.add(signature)
+    return (chosen + extra)[:limit]
+
+
+def _evidence(rows: list[dict], step: int) -> str:
+    """Make a reproducible, stratified teaching set from learn rows alone."""
+    groups = {}
+    for row in rows:
+        groups.setdefault(_kind(row["question"]), []).append(row)
+    rng = random.Random(step)
+    parts = []
+    for kind, group in sorted(groups.items()):
+        misses = [r for r in group if not r["correct"]]
+        hits = [r for r in group if r["correct"]]
+        parts.append(f"\n{kind.upper()} | {len(misses)} misses in {len(group)} questions")
+        for label, pool, n in (("Miss", misses, 4), ("Match", hits, 2)):
+            for r in _sample(pool, n, rng):
+                # Keep every header and row, omit long narrative notes here only.
+                table = r["report"].partition("\n\nTEXT")[0]
+                parts.append(f"{label}\n{table}\n{r['question']}\n"
+                             f"Analyst = {r['model_answer']} | Desk = {r['correct_answer']}")
+    return "\n".join(parts)
+
+
+_OPTIMIZER = """Write a short, self-contained set of instructions for a new
+analyst at this desk. You see errors and successful controls from past questions.
+Reconstruct the desk's arithmetic from the TABLE cells and the Desk number.
+For each wording, test competing interpretations on several examples. Pay
+attention to the unit, denominator, direction of a decrease, sign, scaling,
+order of a ratio, total versus annualized growth, elapsed years, and the
+difference between a change in shares and a relative change. Distinguish a
+one-off row lookup error from a systematic convention. Preserve successful
+rules unless the evidence contradicts them. Ignore rounding of displayed
+labels. Require full precision. Return only the replacement instructions in
+plain English, at most 300 words. Give a separate, explicit symbolic formula
+for each observed wording, defining variables and units. No company names,
+example numbers, years, IDs, output format, code fences or analysis."""
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
             max_rounds: int = MAX_ROUNDS) -> tuple[str, list[dict]]:
-    """Your self-improving loop. Return (best instructions, history).
+    """Propose from learn errors, accept only on independent check gains."""
+    best, history = INITIAL_INSTRUCTIONS, []
+    rounds = min(max_rounds, MAX_ROUNDS)
+    if not learn or not check or rounds < 1:
+        return best, history
 
-    ``learn`` and ``check`` are lists of answered questions: each item has
-    "id", "report", "question" and "answer" (the desk's correct number).
-
-    Useful helpers (provided below):
-        score(llm, instructions, items)  -> (accuracy %, rows), one row per
-            question: "id", "question", "report", "model_answer",
-            "correct_answer", "correct" (1 or 0)
-        mistake_text(row)  -> one wrong row as text for the optimizer
-        ask(llm, system, user)  -> the model's reply as text
-
-    Suggested steps (Tutorial 11, Part 3):
-        1. score INITIAL_INSTRUCTIONS on learn and on check
-        2. show some mistakes to llm_creative (your optimizer prompt) and
-           ask for better instructions
-        3. score the new instructions on check; keep them only if better
-        4. repeat up to max_rounds times
-
-    history: one dictionary per round, e.g.
-        {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
-    """
-    ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    start = time.monotonic()
+    per_round = len(learn) + 1 + len(check)
+    if len(check) + per_round > MAX_CALLS:
+        return best, history
+    best_score, best_rows = score(llm, best, check)
+    baseline = best_score
+    print(f"Initial check {baseline:.1f}%", flush=True)
+    stale = 0
+    for step in range(1, rounds + 1):
+        # Reserve time for the runner's test pass, using observed throughput.
+        elapsed = time.monotonic() - start
+        seconds_per_call = elapsed / max(1, llm.calls())
+        if (best_score == 100 or stale >= 2 or llm.calls() + per_round > MAX_CALLS
+                or elapsed + seconds_per_call * (per_round + 200) > 25 * 60):
+            break
+        learn_score, rows = score(llm, best, learn)
+        print(f"Round {step} | learn {learn_score:.1f}%", flush=True)
+        if learn_score == 100:
+            break
+        prompt = f"Current instructions\n{best}\n\nEvidence\n{_evidence(rows, step)}"
+        new = ask(llm_creative, _OPTIMIZER, prompt).strip()
+        if not new or new == best:
+            break
+        trial, trial_rows = score(llm, new, check)
+        fixed = sum(b["correct"] and not a["correct"] for a, b in zip(best_rows, trial_rows))
+        lost = sum(a["correct"] and not b["correct"] for a, b in zip(best_rows, trial_rows))
+        # On a 100-question check set a lone extra hit may just be noise.
+        kept = trial > best_score and (trial - best_score >= 2 or trial == 100)
+        if kept:
+            best, best_score, best_rows = new, trial, trial_rows
+            stale = 0
+        else:
+            stale += 1
+        history.append(dict(round=step, baseline=baseline, learn_score=learn_score,
+                            check_score=trial, fixed=fixed, lost=lost, kept=kept,
+                            best_score=best_score, calls=llm.calls(), instructions=new))
+        print(f"Round {step} | check {trial:.1f}% | fixed {fixed}, lost {lost} | "
+              f"{'keep' if kept else 'reject'}", flush=True)
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
